@@ -59,7 +59,9 @@ class TrieNode {
   TrieNode() = default;
 
   // Create a TrieNode with some children.
-  explicit TrieNode(std::map<char, std::shared_ptr<const TrieNode>> children) : children_(std::move(children)) {}
+  explicit TrieNode(std::map<char, std::shared_ptr<const TrieNode>> children) : children_(std::move(children)) {
+
+  }
 
   virtual ~TrieNode() = default;
 
@@ -126,12 +128,152 @@ class Trie {
   Trie() = default;
 
   template <class T>
-  auto Get(std::string_view key) const -> const T *;
+  auto Get(std::string_view key) const -> const T *{
+    if ( root_ == nullptr) {
+        return nullptr;
+    }
+    const TrieNode* node = root_.get();
+    for (char ch : key) {
+        auto it = node->children_.find(ch);
+        if (it == node->children_.end()) {
+            return nullptr;
+        }
+        node = it->second.get();
+    }
+    if (!node->is_value_node_) {
+        return nullptr;
+    }
+    const auto* value_node = dynamic_cast<const TrieNodeWithValue<T>*>(node);
+    if (value_node == nullptr) {
+        return nullptr;
+    }
+
+    return value_node->value_.get();
+    
+  }
 
   template <class T>
-  auto Put(std::string_view key, T value) const -> Trie;
+  auto Put(std::string_view key, T value) const -> Trie{
+  if (key.empty()) {
+   auto new_value = std::make_shared<T>(std::move(value));
+    if (root_ == nullptr) {
+        return Trie(std::make_shared<TrieNodeWithValue<T>>(
+            std::map<char, std::shared_ptr<const TrieNode>>{}, new_value));
+    }
+    return Trie(std::make_shared<TrieNodeWithValue<T>>(root_->children_, new_value));
+}
 
-  auto Remove(std::string_view key) const -> Trie;
+    // 我们将构建一条新路径，复用不变的部分
+    std::vector<std::shared_ptr<const TrieNode>> parent_node;
+    std::vector<char> path_chars;
+    parent_node.reserve(key.size()+1);
+
+    std::shared_ptr<const TrieNode> current = root_;
+
+    // 第一阶段：遍历并决定哪些节点需要复制
+    for (size_t i = 0; i < key.size(); ++i) {
+        char ch = key[i];
+        parent_node.push_back(current);
+        path_chars.push_back(ch);
+
+        if (current == nullptr) {
+            // 从这里开始全部新建
+            continue;
+        }
+
+        auto it = current->children_.find(ch);
+        if (it != current->children_.end()) {
+            // 没有这个分支，从这里开始需要新建
+            current = it->second;
+        }else{
+          current=nullptr;
+        }    
+    }
+  auto new_value = std::make_shared<T>(std::move(value));
+std::shared_ptr<const TrieNode> new_child;
+if (current != nullptr) {
+  new_child = std::make_shared<TrieNodeWithValue<T>>(current->children_, new_value);
+} else {
+  new_child = std::make_shared<TrieNodeWithValue<T>>(
+      std::map<char, std::shared_ptr<const TrieNode>>{}, new_value);
+}
+// 倒序重建路径
+for (int i = static_cast<int>(key.size()) - 1; i >= 0; --i) {
+  char ch = path_chars[i];
+  const auto &parent = parent_node[i];
+  std::map<char, std::shared_ptr<const TrieNode>> new_children;
+  if (parent != nullptr) {
+    new_children = parent->children_;
+  }
+  new_children[ch] = new_child;
+  if (parent != nullptr) {
+    auto cloned = parent->Clone();               // 多态克隆：保留值类型
+    cloned->children_ = std::move(new_children); // 只改克隆体
+    new_child = std::shared_ptr<const TrieNode>(std::move(cloned));
+  } else {
+    new_child = std::make_shared<const TrieNode>(std::move(new_children));
+  }
+}
+  return Trie(new_child);
+  }
+
+
+
+auto Remove(std::string_view key) const -> Trie {
+    if (root_ == nullptr) {
+        return *this;
+    }
+
+    std::vector<std::shared_ptr<const TrieNode>> path;
+    path.reserve(key.size() + 1);
+    path.push_back(root_);
+
+    auto current = root_;
+    for (char ch : key) {
+        auto it = current->children_.find(ch);
+        if (it == current->children_.end()) {
+            return *this;
+        }
+        current = it->second;
+        path.push_back(current);
+    }
+
+    if (!current->is_value_node_) {
+        return *this;
+    }
+
+    // 目标节点：去掉 value，保留 children（或变成 nullptr）
+    std::shared_ptr<const TrieNode> new_node;
+    if (current->children_.empty()) {
+        new_node = nullptr;
+    } else {
+        new_node = std::make_shared<TrieNode>(current->children_);
+    }
+
+    // 回溯重建
+    for (int i = static_cast<int>(key.size()) - 1; i >= 0; --i) {
+        char ch = key[i];
+        const auto &parent = path[i];
+
+        auto new_children = parent->children_;
+        if (new_node == nullptr) {
+            new_children.erase(ch);
+        } else {
+            new_children[ch] = new_node;
+        }
+
+        // 彻底剪枝：包括根节点
+        if (new_children.empty() && !parent->is_value_node_) {
+            new_node = nullptr;
+        } else {
+            auto cloned = parent->Clone();              // 需要正确 override
+            cloned->children_ = std::move(new_children);
+            new_node = std::shared_ptr<const TrieNode>(std::move(cloned));
+        }
+    }
+
+    return Trie(new_node);
+}
 
   // Get the root of the trie, should only be used in test cases.
   auto GetRoot() const -> std::shared_ptr<const TrieNode> { return root_; }
