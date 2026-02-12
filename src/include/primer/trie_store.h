@@ -39,12 +39,64 @@ class ValueGuard {
 class TrieStore {
  public:
   template <class T>
-  auto Get(std::string_view key) -> std::optional<ValueGuard<T>>;
+  auto Get(std::string_view key) -> std::optional<ValueGuard<T>>{
+    
+    Trie root_snapshot;
+    {
+    std::lock_guard<std::mutex> lock(root_lock_);
+    root_snapshot = root_;
+    }
+    const T* value_ptr = root_snapshot.Get<T>(key);
+    if (value_ptr != nullptr) {
+    // ValueGuard 会持有 root_snapshot，确保内存不被释放
+    return ValueGuard<T>(std::move(root_snapshot), *value_ptr);
+  }
+  
+  return std::nullopt;
+  }
 
   template <class T>
-  void Put(std::string_view key, T value);
+  void Put(std::string_view key, T value) {
+  // 1. 拿写锁，确保同一时间只有一个线程在执行 Put/Remove
+  std::lock_guard<std::mutex> write_lock(write_lock_);
 
-  void Remove(std::string_view key);
+  // 2. 获取当前的 root
+  Trie current_root;
+  {
+    std::lock_guard<std::mutex> root_lock(root_lock_);
+    current_root = root_;
+  }
+
+  // 3. 调用你写的 Trie::Put。
+  // 这一步是在旧树的基础上生成一棵包含新节点的新树
+  // 这一步最耗时，但它在 root_lock_ 之外！
+  Trie new_trie = current_root.Put<T>(key, std::move(value));
+
+  // 4. 更新 TrieStore 的 root_
+  {
+    std::lock_guard<std::mutex> root_lock(root_lock_);
+    root_ = std::move(new_trie);
+  }
+}
+
+
+  void Remove(std::string_view key){
+     std::lock_guard<std::mutex> write_lock(write_lock_);
+  Trie current_root;
+  {
+    std::lock_guard<std::mutex> root_lock(root_lock_);
+    current_root = root_;
+  }
+  // 3. 调用你写的 Trie::Put。
+  // 这一步是在旧树的基础上生成一棵包含新节点的新树
+  // 这一步最耗时，但它在 root_lock_ 之外！
+  Trie new_trie = current_root.Remove(key);
+  // 4. 更新 TrieStore 的 root_
+  {
+    std::lock_guard<std::mutex> root_lock(root_lock_);
+    root_ = std::move(new_trie);
+  }
+  }
 
  private:
   // This mutex protects the root. Every time you want to access the trie root or modify it, you
