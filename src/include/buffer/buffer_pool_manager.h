@@ -17,7 +17,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
-
+#include "buffer/lru_k_replacer.h"
 #include "buffer/arc_replacer.h"
 #include "common/config.h"
 #include "recovery/log_manager.h"
@@ -58,6 +58,7 @@ class WritePageGuard;
  */
 class FrameHeader {
   friend class BufferPoolManager;
+  friend class DiskScheduler;
   friend class ReadPageGuard;
   friend class WritePageGuard;
 
@@ -81,6 +82,7 @@ class FrameHeader {
   /** @brief The dirty flag. */
   bool is_dirty_;
 
+  page_id_t page_id_ = INVALID_PAGE_ID;
   /**
    * @brief A pointer to the data of the page that this frame holds.
    *
@@ -109,7 +111,7 @@ class FrameHeader {
  */
 class BufferPoolManager {
  public:
-  BufferPoolManager(size_t num_frames, DiskManager *disk_manager, LogManager *log_manager = nullptr);
+  BufferPoolManager(size_t num_frames, DiskManager *disk_manager,size_t k_,LogManager *log_manager = nullptr);
   ~BufferPoolManager();
 
   auto Size() const -> size_t;
@@ -150,7 +152,7 @@ class BufferPoolManager {
   std::list<frame_id_t> free_frames_;
 
   /** @brief The replacer to find unpinned / candidate pages for eviction. */
-  std::shared_ptr<ArcReplacer> replacer_;
+  std::shared_ptr<LRUKReplacer> replacer_;
 
   /** @brief A pointer to the disk scheduler. Shared with the page guards for flushing. */
   std::shared_ptr<DiskScheduler> disk_scheduler_;

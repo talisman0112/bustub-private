@@ -12,6 +12,7 @@
 
 #include "buffer/buffer_pool_manager.h"
 #include "buffer/arc_replacer.h"
+#include "buffer/lru_k_replacer.h"
 #include "common/config.h"
 #include "common/macros.h"
 
@@ -68,11 +69,11 @@ void FrameHeader::Reset() {
  * @param disk_manager The disk manager.
  * @param log_manager The log manager. Please ignore this for P1.
  */
-BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manager, LogManager *log_manager)
+BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manager, size_t k,LogManager *log_manager)
     : num_frames_(num_frames),
       next_page_id_(0),
       bpm_latch_(std::make_shared<std::mutex>()),
-      replacer_(std::make_shared<ArcReplacer>(num_frames)),
+      replacer_(std::make_shared<LRUKReplacer>(num_frames,k)),
       disk_scheduler_(std::make_shared<DiskScheduler>(disk_manager)),
       log_manager_(log_manager) {
   // Not strictly necessary...
@@ -117,7 +118,47 @@ auto BufferPoolManager::Size() const -> size_t { return num_frames_; }
  *
  * @return The page ID of the newly allocated page.
  */
-auto BufferPoolManager::NewPage() -> page_id_t { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::NewPage() -> page_id_t { 
+  std::scoped_lock<std::mutex> bpm_lock(*bpm_latch_);
+  frame_id_t frame_id;
+  if(!free_frames_.empty()){
+    frame_id=free_frames_.back();
+    free_frames_.pop_back();
+  }
+  else{
+    auto value=replacer_->Evict();
+    if(!value){
+    return INVALID_PAGE_ID;
+    }
+  frame_id=*value;
+  std::shared_ptr<FrameHeader> header=frames_[frame_id];
+  if(header->is_dirty_==true){
+    auto promise=disk_scheduler_->CreatePromise();
+    auto future = promise.get_future();
+    DiskRequest req{
+    true,                        // is_write
+    header->data_.data(),        // 数据
+    header->page_id_,// page_id
+    std::move(promise)           // promise
+    };
+    std::vector<DiskRequest> requests;
+    requests.push_back(std::move(req));
+    disk_scheduler_->Schedule(requests);
+    future.get();
+  }
+  page_table_.erase(header->page_id_);
+}
+  page_id_t new_page_id = next_page_id_++;
+  auto &header = frames_[frame_id];
+  header->page_id_ = new_page_id;
+  header->is_dirty_ = false;
+  header->pin_count_ = 1;
+  std::fill(header->data_.begin(), header->data_.end(), 0); 
+  page_table_[new_page_id] = frame_id;
+  replacer_->RecordAccess(frame_id);
+  replacer_->SetEvictable(frame_id, false);
+  return new_page_id;
+ }
 
 /**
  * @brief Removes a page from the database, both on disk and in memory.
@@ -138,7 +179,22 @@ auto BufferPoolManager::NewPage() -> page_id_t { UNIMPLEMENTED("TODO(P1): Add im
  * @param page_id The page ID of the page we want to delete.
  * @return `false` if the page exists but could not be deleted, `true` if the page didn't exist or deletion succeeded.
  */
-auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool { 
+   std::scoped_lock<std::mutex> bpm_lock(*bpm_latch_);
+   if(page_table_.find(page_id)==page_table_.end()){
+      return false;
+   } 
+   frame_id_t frame_id=page_table_[page_id];
+    std::shared_ptr<FrameHeader> header=frames_[frame_id];
+    if(header->pin_count_>0){
+      return false;
+    }
+    page_table_.erase(page_id);
+    header->Reset();
+    free_frames_.push_back(frame_id);
+    disk_scheduler_->DeallocatePage(page_id);
+    return true;
+}
 
 /**
  * @brief Acquires an optional write-locked guard over a page of data. The user can specify an `AccessType` if needed.
@@ -180,7 +236,19 @@ auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool { UNIMPLEMENTED("T
  * returns `std::nullopt`; otherwise, returns a `WritePageGuard` ensuring exclusive and mutable access to a page's data.
  */
 auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_type) -> std::optional<WritePageGuard> {
-  UNIMPLEMENTED("TODO(P1): Add implementation.");
+  std::shared_ptr<FrameHeader> frame = nullptr;
+  {
+    std::scoped_lock<std::mutex> bpm_lock(*bpm_latch_);
+    auto it = page_table_.find(page_id);
+    if (it == page_table_.end()) {
+      return std::nullopt;
+    }
+    frame_id_t frame_id = it->second;
+    frame = frames_[frame_id];
+    replacer_->RecordAccess(frame_id);
+    replacer_->SetEvictable(frame_id, false);
+  }
+  return WritePageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
 }
 
 /**
@@ -208,7 +276,19 @@ auto BufferPoolManager::CheckedWritePage(page_id_t page_id, AccessType access_ty
  * returns `std::nullopt`; otherwise, returns a `ReadPageGuard` ensuring shared and read-only access to a page's data.
  */
 auto BufferPoolManager::CheckedReadPage(page_id_t page_id, AccessType access_type) -> std::optional<ReadPageGuard> {
-  UNIMPLEMENTED("TODO(P1): Add implementation.");
+  std::shared_ptr<FrameHeader> frame = nullptr;
+  {
+    std::scoped_lock<std::mutex> bpm_lock(*bpm_latch_);
+    auto it = page_table_.find(page_id);
+    if (it == page_table_.end()) {
+      return std::nullopt;
+    }
+    frame_id_t frame_id = it->second;
+    frame = frames_[frame_id];
+    replacer_->RecordAccess(frame_id);
+    replacer_->SetEvictable(frame_id, false);
+  }
+  return ReadPageGuard(page_id, frame, replacer_, bpm_latch_, disk_scheduler_);
 }
 
 /**
@@ -280,7 +360,31 @@ auto BufferPoolManager::ReadPage(page_id_t page_id, AccessType access_type) -> R
  * @param page_id The page ID of the page to be flushed.
  * @return `false` if the page could not be found in the page table; otherwise, `true`.
  */
-auto BufferPoolManager::FlushPageUnsafe(page_id_t page_id) -> bool { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::FlushPageUnsafe(page_id_t page_id) -> bool {   
+    auto it = page_table_.find(page_id);
+  if (it == page_table_.end()) {
+    return false;
+  }
+  frame_id_t frame_id = it->second;
+  auto header=frames_[frame_id];
+  if(!header->is_dirty_){
+    return true;
+  }
+  auto promise=disk_scheduler_->CreatePromise();
+  auto future = promise.get_future();
+  DiskRequest req{
+    true,                        // is_write
+    header->data_.data(),        // 数据
+    header->page_id_,
+    std::move(promise)
+    };
+    std::vector<DiskRequest> requests;
+    requests.push_back(std::move(req));
+    disk_scheduler_->Schedule(requests);
+    future.get();
+    header->is_dirty_=false;
+    return true;
+}
 
 /**
  * @brief Flushes a page's data out to disk safely.
@@ -300,7 +404,36 @@ auto BufferPoolManager::FlushPageUnsafe(page_id_t page_id) -> bool { UNIMPLEMENT
  * @param page_id The page ID of the page to be flushed.
  * @return `false` if the page could not be found in the page table; otherwise, `true`.
  */
-auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool { 
+    frame_id_t frame_id;
+    {
+        std::scoped_lock bpm_lock(bpm_latch_);
+        auto it = page_table_.find(page_id);
+        if (it == page_table_.end()) {
+            return false;
+        }
+        frame_id = it->second;
+    }
+  auto header=frames_[frame_id];
+  std::unique_lock frame_lock(header->rwlatch_);
+  if(!header->is_dirty_){
+    return true;
+  }
+  auto promise=disk_scheduler_->CreatePromise();
+  auto future = promise.get_future();
+  DiskRequest req{
+    true,                        
+    header->data_.data(),       
+    header->page_id_,
+    std::move(promise)
+    };
+    std::vector<DiskRequest> requests;
+    requests.push_back(std::move(req));
+    disk_scheduler_->Schedule(requests);
+    future.get();
+    header->is_dirty_=false;
+    return true;
+   }
 
 /**
  * @brief Flushes all page data that is in memory to disk unsafely.
@@ -315,7 +448,28 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool { UNIMPLEMENTED("TO
  *
  * TODO(P1): Add implementation
  */
-void BufferPoolManager::FlushAllPagesUnsafe() { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+void BufferPoolManager::FlushAllPagesUnsafe() {
+  std::vector<std::future<bool>> futures;
+  
+  for (auto &[page_id, frame_id] : page_table_) {
+    auto &header = frames_[frame_id];   
+    std::unique_lock frame_lock(header->rwlatch_);
+    if (!header->is_dirty_) {
+      continue;
+    }
+    
+    auto promise = disk_scheduler_->CreatePromise();
+    auto future=promise.get_future();
+    
+    DiskRequest req{true, header->data_.data(), header->page_id_, std::move(promise)};
+    std::vector<DiskRequest> requests;
+    requests.push_back(std::move(req));
+    disk_scheduler_->Schedule(requests);
+    future.get();
+    header->is_dirty_ = false;
+  }  
+}
+
 
 /**
  * @brief Flushes all page data that is in memory to disk safely.
@@ -329,7 +483,32 @@ void BufferPoolManager::FlushAllPagesUnsafe() { UNIMPLEMENTED("TODO(P1): Add imp
  *
  * TODO(P1): Add implementation
  */
-void BufferPoolManager::FlushAllPages() { UNIMPLEMENTED("TODO(P1): Add implementation."); }
+void BufferPoolManager::FlushAllPages() {
+   std::vector<std::pair<page_id_t, frame_id_t>> pages_to_flush;
+  
+  {
+    std::unique_lock bpm_lock(*bpm_latch_); 
+    for (auto &[pid, fid] : page_table_) {
+      pages_to_flush.emplace_back(pid, fid);
+    }
+  }   
+  for (auto &[page_id, frame_id] : pages_to_flush) {
+    auto &header = frames_[frame_id];
+    std::unique_lock frame_lock(header->rwlatch_);
+    // double check：可能被 evict 或已经 flush 过
+    if (header->page_id_ != page_id || !header->is_dirty_) {
+      continue;
+    }
+    auto promise = disk_scheduler_->CreatePromise();
+    auto future = promise.get_future();
+    DiskRequest req{true, header->data_.data(), header->page_id_, std::move(promise)};
+    std::vector<DiskRequest> requests;
+    requests.push_back(std::move(req));
+    disk_scheduler_->Schedule(requests);
+    future.get();
+    header->is_dirty_ = false;
+  }
+}
 
 /**
  * @brief Retrieves the pin count of a page. If the page does not exist in memory, return `std::nullopt`.
@@ -356,7 +535,14 @@ void BufferPoolManager::FlushAllPages() { UNIMPLEMENTED("TODO(P1): Add implement
  * @return std::optional<size_t> The pin count if the page exists; otherwise, `std::nullopt`.
  */
 auto BufferPoolManager::GetPinCount(page_id_t page_id) -> std::optional<size_t> {
-  UNIMPLEMENTED("TODO(P1): Add implementation.");
-}
-
+    std::unique_lock bpm_lock(*bpm_latch_);
+  
+    auto it = page_table_.find(page_id);
+    if (it == page_table_.end()) {
+    return std::nullopt;
+    }
+    auto &header = frames_[it->second];
+    std::unique_lock frame_lock(header->rwlatch_);
+    return header->pin_count_;
 }  // namespace bustub
+}
